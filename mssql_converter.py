@@ -133,6 +133,25 @@ def _split_function_args(text: str) -> List[str]:
     return args
 
 
+def _find_matching_paren(text: str, open_idx: int) -> int:
+    """Find the index of the ')' that matches the '(' at open_idx (depth-balanced).
+
+    Returns -1 if no matching close paren is found.
+    """
+    depth = 0
+    i = open_idx
+    while i < len(text):
+        ch = text[i]
+        if ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
 def _convert_date_functions(sql: str) -> str:
     """Convert Oracle date functions to MSSQL equivalents."""
     # ADD_MONTHS(date, n) -> DATEADD(month, n, date)
@@ -248,6 +267,23 @@ def _convert_other_functions(sql: str) -> str:
     sql = re.sub(r'(?i)\bBITAND\s*\(\s*([^,]+?)\s*,\s*([^)]+)\s*\)', r'(\1 & \2)', sql)
 
     # SOUNDEX is already standard SQL — no change
+
+    # RAISE_APPLICATION_ERROR(-20001, 'msg') -> RAISERROR(N'msg', 16, 1)
+    # MSSQL's RAISERROR requires severity and state arguments; Oracle's error
+    # number (first arg) has no direct MSSQL equivalent and is dropped.
+    def _replace_raise_application_error(m: re.Match) -> str:
+        args = _split_function_args(m.group(1))
+        if len(args) >= 2:
+            msg = args[1].strip()
+            if msg.startswith("'") and not msg.upper().startswith("N'"):
+                msg = 'N' + msg
+            return f"RAISERROR({msg}, 16, 1)"
+        return m.group(0)
+    sql = re.sub(
+        r'(?i)\bRAISE_APPLICATION_ERROR\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)',
+        _replace_raise_application_error,
+        sql,
+    )
 
     return sql
 
@@ -431,6 +467,210 @@ def _convert_dbms_functions(sql: str) -> str:
     return sql
 
 
+def _convert_if_then_blocks(sql: str) -> str:
+    """Convert Oracle IF/ELSIF/ELSE/END IF blocks to T-SQL IF/BEGIN/END style.
+
+    T-SQL has no THEN/ELSIF/END IF keywords; conditional blocks must be written
+    as `IF cond BEGIN ... END ELSE IF cond BEGIN ... END ELSE BEGIN ... END`.
+
+    This is a best-effort, token-level rewrite that also tracks CASE...END
+    expressions so their own THEN/ELSE/END tokens are left untouched. Deeply
+    irregular or malformed PL/SQL should still be manually reviewed.
+    """
+    token_re = re.compile(
+        r'(?i)\bIF\b|\bELSIF\b|\bELSEIF\b|\bELSE\b|\bEND\s+IF\b|\bTHEN\b|\bCASE\b|\bEND\b'
+    )
+
+    matches = list(token_re.finditer(sql))
+    if not matches:
+        return sql
+
+    result = []
+    pos = 0
+    stack = []  # each frame: {'type': 'IF'|'CASE', 'opened': bool}
+
+    for m in matches:
+        start, end = m.start(), m.end()
+        raw = m.group(0)
+        kind = re.sub(r'\s+', '', raw).upper()
+
+        result.append(sql[pos:start])
+
+        if kind == 'IF':
+            stack.append({'type': 'IF', 'opened': False})
+            result.append(raw)
+        elif kind == 'CASE':
+            stack.append({'type': 'CASE', 'opened': True})
+            result.append(raw)
+        elif kind == 'THEN':
+            if stack and stack[-1]['type'] == 'IF' and not stack[-1]['opened']:
+                result.append('BEGIN')
+                stack[-1]['opened'] = True
+            else:
+                result.append(raw)
+        elif kind in ('ELSIF', 'ELSEIF'):
+            if stack and stack[-1]['type'] == 'IF':
+                if stack[-1]['opened']:
+                    result.append('END\nELSE IF')
+                else:
+                    result.append('ELSE IF')
+                stack[-1]['opened'] = False
+            else:
+                result.append(raw)
+        elif kind == 'ELSE':
+            if stack and stack[-1]['type'] == 'IF':
+                if stack[-1]['opened']:
+                    result.append('END\nELSE\nBEGIN')
+                else:
+                    result.append('ELSE\nBEGIN')
+                stack[-1]['opened'] = True
+            else:
+                result.append(raw)
+        elif kind == 'ENDIF':
+            if stack and stack[-1]['type'] == 'IF':
+                if stack[-1]['opened']:
+                    result.append('END')
+                else:
+                    result.append('END')
+                stack.pop()
+            else:
+                result.append(raw)
+        elif kind == 'END':
+            # Bare END: closes a CASE frame if one is open; otherwise pass through
+            # untouched (e.g. the final END of the procedure/function/trigger body).
+            if stack and stack[-1]['type'] == 'CASE':
+                stack.pop()
+            result.append(raw)
+
+        pos = end
+
+    result.append(sql[pos:])
+    return ''.join(result)
+
+
+def _convert_assignment_statements(sql: str) -> str:
+    """Convert Oracle PL/SQL ':=' assignment to T-SQL 'SET x = y' where possible.
+
+    Handles the common case of a simple variable/parameter assignment starting
+    a statement (after ';', a newline, BEGIN, THEN, ELSE, or LOOP). Any
+    remaining ':=' occurrences (e.g. inside FOR loop headers) are converted to
+    a plain '=' as a fallback.
+    """
+    pattern = re.compile(
+        r'(?i)(^|[;\n]|\bBEGIN\b|\bTHEN\b|\bELSE\b|\bLOOP\b)'
+        r'(\s*)(@?[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)\s*:=\s*'
+    )
+
+    def _repl(m: re.Match) -> str:
+        return f"{m.group(1)}{m.group(2)}SET {m.group(3)} = "
+
+    sql = pattern.sub(_repl, sql)
+    # Fallback for any remaining Oracle-only assignment operator
+    sql = sql.replace(':=', '=')
+    return sql
+
+
+def _wrap_body_in_try(sql: str) -> str:
+    """Insert 'BEGIN TRY' right after the first BEGIN of the routine body.
+
+    Used to pair with an already-inserted 'END TRY\\nBEGIN CATCH' at the
+    EXCEPTION block. Locating the first BEGIN (rather than matching the full
+    CREATE ... AS header via regex) is robust regardless of parameter lists,
+    RETURN clauses, or other header variations.
+    """
+    begin_match = re.search(r'(?i)\bBEGIN\b', sql)
+    if not begin_match:
+        return sql
+    insert_at = begin_match.end()
+    return sql[:insert_at] + "\nBEGIN TRY" + sql[insert_at:]
+
+
+def _convert_single_parameter(raw: str):
+    """Convert one Oracle procedure/function parameter to T-SQL syntax.
+
+    Returns a tuple (converted_text, original_name) where original_name is
+    None if the parameter text could not be parsed.
+    """
+    raw = raw.strip()
+    if not raw:
+        return raw, None
+
+    m = re.match(
+        r'(?is)^([A-Za-z_]\w*)\s+(IN\s+OUT|IN|OUT)?\s*(?:NOCOPY\s+)?(.+)$',
+        raw,
+    )
+    if not m:
+        return raw, None
+
+    name = m.group(1)
+    mode = (m.group(2) or 'IN').upper()
+    mode = re.sub(r'\s+', ' ', mode)
+    rest = m.group(3).strip()
+
+    default_match = re.search(r'(?i)(:=|\bDEFAULT\b)\s*(.+)$', rest, re.DOTALL)
+    if default_match:
+        type_part = rest[:default_match.start()].strip()
+        default_expr = default_match.group(2).strip()
+    else:
+        type_part = rest
+        default_expr = None
+
+    is_output = mode in ('OUT', 'IN OUT')
+
+    param_sql = f"@{name} {type_part}"
+    if default_expr:
+        param_sql += f" = {default_expr}"
+    if is_output:
+        param_sql += " OUTPUT"
+
+    return param_sql, name
+
+
+def _convert_parameters(sql: str) -> str:
+    """Rewrite a CREATE PROCEDURE/FUNCTION parameter list to T-SQL syntax.
+
+    - Prefixes parameter names with '@'.
+    - Drops the Oracle 'IN' keyword (T-SQL default) and converts 'OUT'/'IN OUT'
+      to a trailing 'OUTPUT' keyword placed after the data type.
+    - Converts ':=' / 'DEFAULT' parameter defaults to T-SQL '= expr' form.
+    - Prefixes all references to each parameter elsewhere in the source with
+      '@' so the body remains consistent with the new declaration.
+    """
+    header_match = re.search(
+        r'(?i)CREATE\s+(?:OR\s+REPLACE\s+)?(?:PROCEDURE|FUNCTION)\s+[\w."]+\s*\(',
+        sql,
+    )
+    if not header_match:
+        return sql
+
+    open_idx = header_match.end() - 1
+    close_idx = _find_matching_paren(sql, open_idx)
+    if close_idx == -1:
+        return sql
+
+    param_str = sql[open_idx + 1:close_idx]
+    if not param_str.strip():
+        return sql
+
+    raw_params = _split_function_args(param_str)
+    new_params = []
+    param_names = []
+    for raw in raw_params:
+        converted, name = _convert_single_parameter(raw)
+        new_params.append(converted)
+        if name:
+            param_names.append(name)
+
+    new_param_str = ', '.join(new_params)
+    sql = sql[:open_idx + 1] + new_param_str + sql[close_idx:]
+
+    # Prefix references to these parameters throughout the rest of the source.
+    for name in param_names:
+        sql = re.sub(rf'(?i)(?<!@)\b{re.escape(name)}\b', f'@{name}', sql)
+
+    return sql
+
+
 def _convert_all_oracle_functions(sql: str) -> str:
     """Apply all Oracle function conversions in the correct order.
 
@@ -444,6 +684,24 @@ def _convert_all_oracle_functions(sql: str) -> str:
     sql = _convert_regex_functions(sql)
     sql = _convert_dbms_functions(sql)
     return sql
+
+
+def _supports_identity_type(mssql_type: str) -> bool:
+    """Return True if the MSSQL type can legally carry an IDENTITY property.
+
+    MSSQL only allows IDENTITY on int/bigint/smallint/tinyint or on
+    decimal/numeric with scale 0. Applying IDENTITY to any other type
+    (e.g. NVARCHAR) is a syntax error.
+    """
+    base = mssql_type.split('(')[0].strip().upper()
+    if base in ('INT', 'BIGINT', 'SMALLINT', 'TINYINT'):
+        return True
+    if base in ('DECIMAL', 'NUMERIC'):
+        m = re.search(r'\(\s*\d+\s*,\s*(\d+)\s*\)', mssql_type)
+        if m:
+            return int(m.group(1)) == 0
+        return True  # no explicit scale => defaults to 0
+    return False
 
 
 def convert_data_type(
@@ -712,14 +970,21 @@ class TableConverter:
         )
         parts.append(mssql_type)
         
-        # Identity for auto-increment primary keys
-        if identity_column and col.name == identity_column:
-            parts.append("IDENTITY(1,1)")
-        
-        # Default value
-        default = convert_default_value(col.data_default, mssql_type, self.config)
-        if default:
-            parts.append(f"DEFAULT {default}")
+        # Identity for auto-increment primary keys.
+        # IDENTITY can only be applied to integer/decimal(p,0) types, and
+        # MSSQL does not allow IDENTITY and DEFAULT on the same column.
+        use_identity = (
+            bool(identity_column)
+            and col.name == identity_column
+            and _supports_identity_type(mssql_type)
+        )
+        if use_identity:
+            parts.append(self._get_identity_clause(col))
+        else:
+            # Default value
+            default = convert_default_value(col.data_default, mssql_type, self.config)
+            if default:
+                parts.append(f"DEFAULT {default}")
         
         # Nullable
         if not col.nullable:
@@ -728,6 +993,20 @@ class TableConverter:
             parts.append("NOT NULL")  # PK columns are always NOT NULL
         
         return ' '.join(parts)
+
+    def _get_identity_clause(self, col: ColumnDef) -> str:
+        """Build an IDENTITY(seed, increment) clause.
+
+        If the column's Oracle default references a sequence
+        (e.g. "MY_SEQ.NEXTVAL"), use that sequence's actual last_number and
+        increment_by so the generated IDENTITY values line up with what
+        Oracle would have produced next. Falls back to IDENTITY(1, 1).
+        """
+        default = col.data_default or ""
+        seq_match = re.search(r'(?i)"?([A-Za-z_][\w$#]*)"?\.\s*NEXTVAL', default)
+        if seq_match:
+            return convert_sequence_to_identity(seq_match.group(1), self.sequences)
+        return "IDENTITY(1, 1)"
 
     def _convert_check_condition(self, condition: str) -> str:
         """Convert Oracle check condition to MSSQL-compatible format."""
@@ -1148,13 +1427,14 @@ class ProcedureConverter:
         """Convert procedure/function source code."""
         sql = source
 
+        # Convert the parameter list to T-SQL syntax (@name prefix, OUTPUT
+        # placement, DEFAULT/:=) and prefix references to those parameters
+        # throughout the body. Must run before the "OR REPLACE" removal below
+        # since its header regex tolerates OR REPLACE either way.
+        sql = _convert_parameters(sql)
+
         # Remove Oracle-specific directives
         sql = re.sub(r'(?i)CREATE\s+(OR\s+REPLACE\s+)?', 'CREATE ', sql)
-
-        # Convert parameter modes
-        sql = re.sub(r'(?i)\bIN\s+OUT\b', 'OUTPUT', sql)
-        sql = re.sub(r'(?i)\bOUT\b', 'OUTPUT', sql)
-        # Keep IN parameters without keyword (MSSQL default)
 
         # Convert parameter types
         for oracle_type, mssql_type in DEFAULT_TYPE_MAPPINGS.items():
@@ -1192,13 +1472,20 @@ class ProcedureConverter:
             sql = re.sub(r'(?i)(\w+)\.CURRVAL',
                          r'/* MANUAL: Replace \1.CURRVAL with SCOPE_IDENTITY() or stored variable */', sql)
 
+        # Convert IF/ELSIF/ELSE/END IF blocks to T-SQL IF/BEGIN/END style
+        sql = _convert_if_then_blocks(sql)
+
+        # Convert Oracle ':=' assignment to T-SQL 'SET x = y'
+        sql = _convert_assignment_statements(sql)
+
         # Convert exception handling to TRY...CATCH skeleton
         # Note: This is a best-effort regex conversion. Complex PL/SQL requires manual review.
         if re.search(r'(?i)EXCEPTION\s+WHEN\s+OTHERS\s+THEN', sql):
             # Replace EXCEPTION block with END TRY BEGIN CATCH
             sql = re.sub(r'(?i)EXCEPTION\s+WHEN\s+OTHERS\s+THEN', 'END TRY\nBEGIN CATCH', sql)
-            # Wrap main body in BEGIN TRY (find the first BEGIN after CREATE)
-            sql = re.sub(r'(?i)(CREATE\s+(PROCEDURE|FUNCTION)\s+\w+\s+AS\s+)', r'\1BEGIN TRY\n', sql, count=1)
+            # Wrap main body in BEGIN TRY (finds the first BEGIN, robust to
+            # parameter lists / RETURN clauses in the header)
+            sql = _wrap_body_in_try(sql)
             # Add END CATCH and closing END if missing
             if not re.search(r'(?i)END\s*;\s*$', sql):
                 sql = sql.rstrip() + "\nEND CATCH;\nEND"
@@ -1206,35 +1493,37 @@ class ProcedureConverter:
         # Remove PRAGMA statements
         sql = re.sub(r'(?i)PRAGMA\s+.*?;?', '', sql)
 
-        # Remove semicolons after END for MSSQL (keep final END;)
-        sql = re.sub(r'(?i)(?!END\s*;)\bEND\s*;', 'END', sql)
-
         return sql
 
     def _add_returns_clause(self, source: str, args: List[Dict]) -> str:
         """Add RETURNS clause for MSSQL functions."""
-        # Find function definition line
-        func_match = re.search(r'(?i)(CREATE\s+FUNCTION\s+\w+\s*)\(', source)
+        # Find function definition line and its parameter list, using
+        # depth-balanced paren matching so parameter types containing
+        # parens (e.g. NVARCHAR(50)) don't truncate the match early.
+        func_match = re.search(r'(?i)CREATE\s+FUNCTION\s+[\w."]+\s*\(', source)
         if func_match:
-            # Check for explicit RETURN type in extracted arguments.
-            return_arg = None
-            for arg in args:
-                if arg.get('name', '').upper() == 'RETURN':
-                    return_arg = arg
-                    break
-            if return_arg is None:
+            open_idx = func_match.end() - 1
+            close_idx = _find_matching_paren(source, open_idx)
+            if close_idx != -1:
+                # Check for explicit RETURN type in extracted arguments.
+                return_arg = None
                 for arg in args:
-                    if arg.get('in_out') == 'OUT':
+                    if arg.get('name', '').upper() == 'RETURN':
                         return_arg = arg
                         break
-            if return_arg and return_arg.get('data_type'):
-                return_type = convert_data_type(return_arg['data_type'])
-                source = re.sub(
-                    r'(?i)(CREATE\s+FUNCTION\s+\w+\s*\([^)]*\))',
-                    rf'\1 RETURNS {return_type}',
-                    source
-                )
-        
+                if return_arg is None:
+                    for arg in args:
+                        if arg.get('in_out') == 'OUT':
+                            return_arg = arg
+                            break
+                if return_arg and return_arg.get('data_type'):
+                    return_type = convert_data_type(return_arg['data_type'])
+                    source = (
+                        source[:close_idx + 1]
+                        + f" RETURNS {return_type}"
+                        + source[close_idx + 1:]
+                    )
+
         return source
 
 
@@ -1257,12 +1546,34 @@ class TriggerConverter:
         
         # Convert trigger source
         source = self._convert_source(trigger.source, trigger)
-        
+
+        if re.search(r'(?i)\bBEFORE\s+(INSERT|UPDATE|DELETE)', trigger.source):
+            source = self._add_instead_of_review_notice(source, table_name)
+
         lines.append(source)
         lines.append("GO")
         lines.append("")
         
         return '\n'.join(lines)
+
+    def _add_instead_of_review_notice(self, source: str, table_name: str) -> str:
+        """Prepend a manual-review warning for BEFORE -> INSTEAD OF conversions.
+
+        MSSQL has no equivalent of Oracle's BEFORE row trigger. INSTEAD OF
+        triggers REPLACE the original DML entirely, so unless the trigger body
+        explicitly re-issues the INSERT/UPDATE/DELETE against the base table
+        (using the INSERTED/DELETED pseudo-tables), no data will actually be
+        written and this will silently drop the operation.
+        """
+        notice = (
+            "/* MANUAL REVIEW REQUIRED: Oracle BEFORE trigger converted to INSTEAD OF.\n"
+            "   INSTEAD OF triggers REPLACE the original INSERT/UPDATE/DELETE statement.\n"
+            "   You MUST add explicit DML against the base table inside this trigger,\n"
+            "   e.g. INSERT INTO " + f"{self.config.target_schema}.{quote_identifier(table_name)}"
+            " (...) SELECT ... FROM INSERTED;\n"
+            "   otherwise the original operation will be silently dropped. */\n"
+        )
+        return notice + source
 
     def _convert_source(self, source: str, trigger: TriggerDef) -> str:
         """Convert trigger source code."""
@@ -1282,9 +1593,6 @@ class TriggerConverter:
         sql = re.sub(r':NEW\.', 'INSERTED.', sql)
         sql = re.sub(r':OLD\.', 'DELETED.', sql)
 
-        # Convert raising application error
-        sql = re.sub(r'(?i)RAISE_APPLICATION_ERROR\s*\(\s*[^,]+,\s*', 'RAISERROR(N', sql)
-
         # Convert SYSDATE/SYSTIMESTAMP (before _convert_all_oracle_functions)
         sql = re.sub(r'(?i)\bSYSDATE\b', 'GETDATE()', sql)
         sql = re.sub(r'(?i)\bSYSTIMESTAMP\b', 'SYSDATETIME()', sql)
@@ -1292,7 +1600,7 @@ class TriggerConverter:
         # Convert NVL -> ISNULL (before _convert_all_oracle_functions)
         sql = re.sub(r'(?i)\bNVL\s*\(', 'ISNULL(', sql)
 
-        # Apply all Oracle function conversions
+        # Apply all Oracle function conversions (includes RAISE_APPLICATION_ERROR -> RAISERROR)
         sql = _convert_all_oracle_functions(sql)
 
         # Convert string concatenation
@@ -1306,11 +1614,16 @@ class TriggerConverter:
             sql = re.sub(r'(?i)(\w+)\.CURRVAL',
                          r'/* MANUAL: Replace \1.CURRVAL with SCOPE_IDENTITY() or stored variable */', sql)
 
+        # Convert IF/ELSIF/ELSE/END IF blocks to T-SQL IF/BEGIN/END style
+        sql = _convert_if_then_blocks(sql)
+
+        # Convert Oracle ':=' assignment to T-SQL 'SET x = y'
+        sql = _convert_assignment_statements(sql)
+
         # Convert EXCEPTION block to TRY...CATCH skeleton
         if re.search(r'(?i)EXCEPTION\s+WHEN\s+OTHERS\s+THEN', sql):
             sql = re.sub(r'(?i)EXCEPTION\s+WHEN\s+OTHERS\s+THEN', 'END TRY\nBEGIN CATCH', sql)
-            sql = re.sub(r'(?i)(CREATE\s+TRIGGER\s+\w+\s+ON\s+\w+\s+(?:INSTEAD\s+OF|AFTER)\s+\w+\s+AS\s+)',
-                         r'\1BEGIN TRY\n', sql, count=1, flags=re.IGNORECASE)
+            sql = _wrap_body_in_try(sql)
             sql = sql.rstrip() + "\nEND CATCH;\nEND"
 
         return sql
